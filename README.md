@@ -110,6 +110,11 @@ address, and give your LIFX bulbs a fixed address in your router's settings
 so hars keeps finding them. Home Assistant in Docker Desktop has the same
 limit.
 
+**Or run it natively, without Docker.** Build hars from source and run it
+straight on your Mac. It then uses your Mac's own network, so finding devices
+on your LAN works as it does on Linux. You start it and upgrade it yourself.
+The steps are in [the install details](docs/INSTALL.md#natively-on-macos-without-docker).
+
 ### Windows
 
 Open **PowerShell** from the Start menu and run:
@@ -272,7 +277,8 @@ commands.
 
 - **The command says Docker isn't running.** Open your Docker app (Docker
   Desktop, OrbStack, or colima on a Mac; Docker Desktop on Windows) and wait
-  until it says that it is running. Paste the command again.
+  until it says that it is running. Paste the command again. On a Mac you
+  can also [skip Docker](docs/INSTALL.md#natively-on-macos-without-docker).
 - **The page doesn't load from another device.** Use the address with
   numbers that the installer printed, not `localhost`. Check that both
   devices are on the same network. On Windows, allow Docker Desktop through
