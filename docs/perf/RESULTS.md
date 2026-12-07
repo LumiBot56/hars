@@ -648,3 +648,17 @@ A message is dispatched to its entities with their value templates
 rendered together on one render thread (HA renders on its event loop):
 2,000 Zigbee2MQTT messages, each for six templated sensors, took 61.6 µs a
 message end to end (release build, in-memory broker, two worker threads).
+
+### The `humidifier` component, 2026-12-07
+
+One entity component: it holds the `humidifier.*` services and the
+(de)humidifiers platforms add, and is made by the first platform that asks
+for it. Nothing of it runs on an install with no humidifier: no timer, no
+task, no socket. (This was PR #87's four components; main gained its own
+`fan`, `number` and `select` in #118, so only `humidifier` is new.)
+
+Release binary (macOS aarch64, `cargo build --release --locked -p
+ha-server`, each tree with its own target directory; the Docker VM here
+has too little memory for a Linux release build): main (4d2ad2b)
+11,458,192 bytes, branch (ac5783c) 11,491,232 (+33,040): the component and
+its translation, icon and manifest rows.

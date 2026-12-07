@@ -9,6 +9,7 @@ pub mod cover;
 pub mod fan;
 pub mod flow;
 pub mod hue;
+pub mod humidifier;
 pub mod lifx;
 pub mod light;
 pub mod lock;

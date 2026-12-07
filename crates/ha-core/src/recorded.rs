@@ -45,6 +45,13 @@ pub fn domain_unrecorded(domain: &str) -> &'static [&'static str] {
             "target_temp_step",
             "preset_modes",
         ],
+        // `humidifier/__init__.py` HumidifierEntity.
+        "humidifier" => &[
+            "min_humidity",
+            "max_humidity",
+            "available_modes",
+            "target_humidity_step",
+        ],
         // `sensor/__init__.py` SensorEntity.
         "sensor" => &["options"],
         // `select/__init__.py` SelectEntity.

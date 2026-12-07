@@ -20,7 +20,7 @@ Home Assistant Core 2026.6.1
   hars reproduces the behaviour, storage formats, HTTP and WebSocket API,
   and service schemas of Home Assistant's core and of these components:
   api, auth, automation, brands, button, climate, config, frontend, history,
-  hue, lifx, light, logbook, lovelace, met, mobile_app, mqtt, notify,
+  hue, humidifier, lifx, light, logbook, lovelace, met, mobile_app, mqtt, notify,
   onboarding, person, recorder, scene, sun, switch, switchbot_cloud,
   system_log, weather, websocket_api, and zone. The translations, icons, manifests, and
   the country, currency, language, unit, and light-profile tables that hars

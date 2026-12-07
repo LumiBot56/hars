@@ -7,6 +7,7 @@ use crate::button::Buttons;
 use crate::climate::Climates;
 use crate::cover::Covers;
 use crate::fan::Fans;
+use crate::humidifier::Humidifiers;
 use crate::light::{Lights, Profiles};
 use crate::lock::Locks;
 use crate::media_player::MediaPlayers;
@@ -54,6 +55,7 @@ pub struct Components {
     scenes: OnceLock<Arc<Scenes>>,
     buttons: OnceLock<Arc<Buttons>>,
     climates: OnceLock<Arc<Climates>>,
+    humidifiers: OnceLock<Arc<Humidifiers>>,
     vacuums: OnceLock<Arc<Vacuums>>,
     selects: OnceLock<Arc<Selects>>,
     numbers: OnceLock<Arc<Numbers>>,
@@ -114,6 +116,7 @@ impl Components {
             scenes: OnceLock::new(),
             buttons: OnceLock::new(),
             climates: OnceLock::new(),
+            humidifiers: OnceLock::new(),
             vacuums: OnceLock::new(),
             selects: OnceLock::new(),
             numbers: OnceLock::new(),
@@ -291,6 +294,16 @@ impl Components {
         self.locks
             .get_or_init(|| {
                 let c = Arc::new(Locks::default());
+                c.register_services(&self.hass, self.registries.clone());
+                c
+            })
+            .clone()
+    }
+
+    pub fn humidifiers(&self) -> Arc<Humidifiers> {
+        self.humidifiers
+            .get_or_init(|| {
+                let c = Arc::new(Humidifiers::default());
                 c.register_services(&self.hass, self.registries.clone());
                 c
             })
