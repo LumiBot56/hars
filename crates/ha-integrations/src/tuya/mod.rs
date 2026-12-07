@@ -14,6 +14,9 @@
 //!   import.
 //! - A device renamed in the Smart Life app (`nameUpdate`) keeps its old
 //!   name until the entry is set up again; HA renames it at once.
+//! - A device paired to (`bindUser`) or removed from (`delete`) the Smart
+//!   Life account comes or goes when the entry is set up again; HA follows
+//!   it at once.
 //! - The fan has on/off only (no speed, oscillation or direction).
 //! - The SDK's version report, and its `unload` when the entry is removed,
 //!   are not sent.
@@ -101,7 +104,8 @@ impl Spec {
     }
     /// A value to send, back in the device's integer.
     fn unscaled(&self, v: f64) -> i64 {
-        (v * 10f64.powi(self.scale())).round() as i64
+        // Python's `round`: halves go to the even neighbour.
+        (v * 10f64.powi(self.scale())).round_ties_even() as i64
     }
 }
 
@@ -208,6 +212,21 @@ fn desc(domain: &'static str, key: &'static str, kind: Kind) -> Desc {
 }
 
 impl Desc {
+    /// `_process_device_update`: a switch, select, number, sensor or
+    /// binary sensor whose code a push didn't report keeps its state
+    /// unwritten (`skip_update`); a humidifier or fan is always written.
+    fn skips(&self, updated: &[String]) -> bool {
+        match &self.kind {
+            Kind::Switch { code }
+            | Kind::Select { code }
+            | Kind::Number { code }
+            | Kind::Sensor { code }
+            | Kind::Binary { code, .. }
+            | Kind::Bitmap { code, .. } => !updated.iter().any(|u| u == code),
+            Kind::Humidifier { .. } | Kind::Fan { .. } => false,
+        }
+    }
+
     fn named(mut self, tk: &'static str, name: &'static str) -> Self {
         self.translation_key = Some(tk);
         self.name = Some(name);
@@ -664,23 +683,37 @@ pub struct Shared {
 
 impl Shared {
     async fn send(&self, device: &str, commands: Value) -> Result<(), ServiceError> {
-        let clock = self.hass.clock();
-        if let Some((v, at)) = self.last_command.lock().get(device)
-            && *v == commands
-            && clock.instant().saturating_duration_since(*at) < Duration::from_secs(10)
+        let now = self.hass.clock().instant();
         {
-            return Ok(());
+            // Claimed before it is posted, as `Filter.call` does, so two
+            // overlapping calls send it once.
+            let mut last = self.last_command.lock();
+            if let Some((v, at)) = last.get(device)
+                && *v == commands
+                && now.saturating_duration_since(*at) < Duration::from_secs(10)
+            {
+                return Ok(());
+            }
+            last.insert(device.to_owned(), (commands.clone(), now));
         }
-        self.api
+        let sent = self
+            .api
             .post(
                 &format!("/v1.1/m/thing/{device}/commands"),
                 json!({"commands": commands}),
             )
-            .await
-            .map_err(|e| ServiceError::Failed(format!("Tuya command failed: {e}")))?;
-        self.last_command
-            .lock()
-            .insert(device.to_owned(), (commands, clock.instant()));
+            .await;
+        if let Err(e) = sent {
+            // A command that wasn't sent may be tried again at once.
+            let mut last = self.last_command.lock();
+            if last
+                .get(device)
+                .is_some_and(|(v, at)| *v == commands && *at == now)
+            {
+                last.remove(device);
+            }
+            return Err(ServiceError::Failed(format!("Tuya command failed: {e}")));
+        }
         Ok(())
     }
 
@@ -880,12 +913,7 @@ impl Ent {
         available.sort();
         let mut expected: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
         expected.sort();
-        // Python's `str()` of a list of strings.
-        let list = |v: &[String]| {
-            let items: Vec<String> = v.iter().map(|s| format!("'{s}'")).collect();
-            format!("[{}]", items.join(", "))
-        };
-        let (expected, available) = (list(&expected), list(&available));
+        let (expected, available) = (py_list(&expected), py_list(&available));
         let mut p = Map::new();
         p.insert("expected".into(), json!(expected));
         p.insert("available".into(), json!(available));
@@ -919,6 +947,14 @@ impl Ent {
     }
 
     async fn send_enum(&self, code: &str, v: &str) -> Result<(), ServiceError> {
+        // `EnumTypeInformation.prepare_set_value`: a `ValueError`.
+        let range = self.shared.spec(&self.device, code).range();
+        if !range.iter().any(|r| r == v) {
+            return Err(ServiceError::Unknown(format!(
+                "Enum value `{v}` out of range: {}",
+                py_list(&range)
+            )));
+        }
         self.shared
             .send(&self.device, json!([{"code": code, "value": v}]))
             .await
@@ -927,6 +963,12 @@ impl Ent {
     fn with_dev<T>(&self, f: impl FnOnce(&Dev) -> T) -> Option<T> {
         self.shared.devices.lock().get(&self.device).map(f)
     }
+}
+
+/// Python's `str()` of a list of strings.
+fn py_list(v: &[String]) -> String {
+    let items: Vec<String> = v.iter().map(|s| format!("'{s}'")).collect();
+    format!("[{}]", items.join(", "))
 }
 
 /// The entity as each component sees it.
@@ -1120,7 +1162,7 @@ fn specs(list: Option<&Value>) -> HashMap<String, Spec> {
 /// `Manager.update_device_cache` (SDK 0.2.8): every home's devices with
 /// their specifications, push format and report types. Also the home ids,
 /// for the owner topic.
-async fn fetch(api: &Api) -> Result<(Vec<String>, Vec<Dev>), ApiError> {
+async fn fetch(api: &Arc<Api>) -> Result<(Vec<String>, Vec<Dev>), ApiError> {
     let homes = api.get("/v1.0/m/life/users/homes", None).await?;
     let home_ids: Vec<String> = homes["result"]
         .as_array()
@@ -1295,14 +1337,20 @@ fn register(
     }
 }
 
-/// Apply one push message (`Manager.on_message`); the device it was for.
-/// A rename (`nameUpdate`) is not followed: see the module's notes.
-fn on_message(devices: &mut HashMap<String, Dev>, msg: &Value) -> Option<String> {
+/// Apply one push message (`Manager.on_message`); the device it was for,
+/// and the codes it reported (`updated_status_properties`; none for an
+/// online or offline change). A rename (`nameUpdate`) is not followed: see
+/// the module's notes.
+fn on_message(
+    devices: &mut HashMap<String, Dev>,
+    msg: &Value,
+) -> Option<(String, Option<Vec<String>>)> {
     let data = msg.get("data")?;
     match msg.get("protocol").and_then(Value::as_i64) {
         Some(4) => {
             let id = data.get("devId")?.as_str()?;
             let dev = devices.get_mut(id)?;
+            let mut updated = Vec::new();
             for item in data.get("status")?.as_array()? {
                 let Some(value) = item.get("value") else {
                     continue;
@@ -1322,9 +1370,10 @@ fn on_message(devices: &mut HashMap<String, Dev>, msg: &Value) -> Option<String>
                         None => continue,
                     }
                 };
-                dev.status.insert(code, value.clone());
+                dev.status.insert(code.clone(), value.clone());
+                updated.push(code);
             }
-            Some(id.to_owned())
+            Some((id.to_owned(), Some(updated)))
         }
         Some(20) => {
             let id = data.get("bizData")?.get("devId")?.as_str()?;
@@ -1334,7 +1383,7 @@ fn on_message(devices: &mut HashMap<String, Dev>, msg: &Value) -> Option<String>
                 "offline" => dev.online = false,
                 _ => return None,
             }
-            Some(id.to_owned())
+            Some((id.to_owned(), None))
         }
         _ => None,
     }
@@ -1382,7 +1431,10 @@ pub async fn run(
         status.set(EntryState::SetupError, None);
         return;
     };
-    let client = match ha_http::Client::builder(crate::USER_AGENT).build() {
+    let client = match ha_http::Client::builder(crate::USER_AGENT)
+        .credential_header(ha_http::header::HeaderName::from_static("x-token"))
+        .build()
+    {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("tuya: {e}");
@@ -1390,7 +1442,13 @@ pub async fn run(
             return;
         }
     };
-    let api = Api::new(client, hass.clock().clone(), endpoint, token);
+    let api = Api::new(
+        client,
+        hass.clock().clone(),
+        endpoint,
+        token,
+        hass.is_shadow(),
+    );
     {
         // `TokenListener.update_token`: the entry keeps the new pair.
         let store = store.clone();
@@ -1573,9 +1631,11 @@ pub async fn run(
                     return;
                 };
                 let changed = on_message(&mut shared.devices.lock(), &msg);
-                if let Some(id) = changed {
+                if let Some((id, updated)) = changed {
                     for e in ents.iter().filter(|e| e.device == id) {
-                        e.write();
+                        if updated.as_deref().is_none_or(|u| !e.d.skips(u)) {
+                            e.write();
+                        }
                     }
                 }
             },

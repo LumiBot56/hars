@@ -84,6 +84,9 @@ pub struct Api {
     /// One refresh at a time.
     refreshing: tokio::sync::Mutex<()>,
     on_token: Mutex<Option<TokenListener>>,
+    /// Shadow mode: never refresh. Tuya rotates the refresh token, so a
+    /// refresh here would end the login Home Assistant still runs on.
+    no_refresh: bool,
 }
 
 /// `_random_nonce`.
@@ -176,6 +179,7 @@ impl Api {
         clock: ha_core::Clock,
         endpoint: String,
         token: Token,
+        no_refresh: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             client,
@@ -184,6 +188,7 @@ impl Api {
             token: Mutex::new(token),
             refreshing: tokio::sync::Mutex::new(()),
             on_token: Mutex::new(None),
+            no_refresh,
         })
     }
 
@@ -196,22 +201,37 @@ impl Api {
         self.token.lock().clone()
     }
 
-    pub async fn get(&self, path: &str, params: Option<Value>) -> Result<Value, ApiError> {
+    pub async fn get(
+        self: &Arc<Self>,
+        path: &str,
+        params: Option<Value>,
+    ) -> Result<Value, ApiError> {
         self.refresh_if_needed().await;
         self.request(Method::GET, path, params, None).await
     }
 
-    pub async fn post(&self, path: &str, body: Value) -> Result<Value, ApiError> {
+    pub async fn post(self: &Arc<Self>, path: &str, body: Value) -> Result<Value, ApiError> {
         self.refresh_if_needed().await;
         self.request(Method::POST, path, None, Some(body)).await
     }
 
     /// `refresh_access_token_if_need`: a failure is logged and the old
     /// token tried anyway, as the SDK does.
-    async fn refresh_if_needed(&self) {
+    async fn refresh_if_needed(self: &Arc<Self>) {
         if self.token.lock().expires_at() - 60_000 > self.now_ms() {
             return;
         }
+        if self.no_refresh {
+            tracing::warn!("tuya: shadow mode: the access token is not refreshed");
+            return;
+        }
+        // On its own task: a caller cancelled mid-refresh (an automation
+        // restarted) must not drop the new pair Tuya has already moved to.
+        let api = self.clone();
+        let _ = tokio::spawn(async move { api.refresh().await }).await;
+    }
+
+    async fn refresh(&self) {
         let _one = self.refreshing.lock().await;
         if self.token.lock().expires_at() - 60_000 > self.now_ms() {
             return;

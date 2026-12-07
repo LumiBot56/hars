@@ -245,8 +245,11 @@ Not yet:
 - The QR-code config flow: an entry only comes from an import.
 - Every other Tuya category, and fan speed, oscillation and direction.
 - Tuya's tap-to-run scenes (HA makes `scene` entities of them).
+- The feeder services `tuya.get_feeder_meal_plan` and
+  `tuya.set_feeder_meal_plan`.
 - A device renamed in the Smart Life app keeps its old name until the entry
-  is set up again.
+  is set up again; one paired to or removed from the account likewise only
+  comes or goes then.
 - Value conversions other than the SDK's `default` in local-format pushes.
 
 ### Weather

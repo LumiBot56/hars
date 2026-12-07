@@ -48,6 +48,8 @@ struct Cloud {
     fail: Mutex<usize>,
     /// Where `access/config` sends MQTT.
     broker: Mutex<String>,
+    /// Answer token refreshes only after a pause.
+    slow_refresh: Mutex<bool>,
 }
 
 fn percent_decode(s: &str) -> String {
@@ -225,6 +227,9 @@ async fn cloud() -> (String, Arc<Cloud>) {
                     path: path.clone(),
                     body,
                 });
+                if path.starts_with("/v1.0/m/token/") && *srv.slow_refresh.lock() {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
                 let failing = {
                     let mut f = srv.fail.lock();
                     let failing = *f > 0;
@@ -282,7 +287,10 @@ impl Drop for Running {
 }
 
 fn start(base: &str, expired: bool) -> Running {
-    let hass = Hass::new();
+    start_on(Hass::new(), base, expired)
+}
+
+fn start_on(hass: Hass, base: &str, expired: bool) -> Running {
     let entry = entry(&hass, expired);
     let store = ConfigEntries::in_memory(&hass, vec![entry.clone()]);
     let registry = Registry::in_memory(&hass, Default::default());
@@ -640,4 +648,167 @@ fn temperature_units_are_normalised() {
     d.status.insert("temp_unit_convert".into(), json!("f"));
     assert_eq!(temperature_unit(&d, None), Some("°F"));
     assert!((convert_temp(68.0, "°F", "°C") - 20.0).abs() < 1e-9);
+}
+
+#[test]
+fn values_are_scaled_back_as_python_rounds() {
+    let spec = |scale: i64| Spec {
+        kind: "Integer".into(),
+        values: json!({"scale": scale}),
+        report_type: None,
+    };
+    // `round(value * 10**scale)`: halves go to the even neighbour.
+    assert_eq!(spec(0).unscaled(2.5), 2);
+    assert_eq!(spec(0).unscaled(3.5), 4);
+    assert_eq!(spec(1).unscaled(0.25), 2);
+    assert_eq!(spec(1).unscaled(2.0), 20);
+}
+
+#[tokio::test]
+async fn a_mode_out_of_range_is_not_sent() {
+    let (base, cloud) = cloud().await;
+    let mut spec = vector("cloud")["specifications"]["dev_dehumidifier"].clone();
+    let mode = json!({"code": "mode", "desc": "", "name": "mode", "type": "Enum",
+        "values": "{\"range\":[\"auto\",\"sleep\"]}"});
+    for k in ["functions", "status"] {
+        spec[k].as_array_mut().unwrap().push(mode.clone());
+    }
+    cloud.once.lock().insert(
+        "GET /v1.1/m/life/dev_dehumidifier/specifications".into(),
+        VecDeque::from([spec]),
+    );
+    let r = loaded(&base, &cloud).await;
+    cloud.take();
+    let call = |mode: &str| {
+        let data = json!({"entity_id": "humidifier.dry", "mode": mode});
+        r.hass.call_service(
+            "humidifier",
+            "set_mode",
+            data.as_object().cloned().unwrap(),
+            None,
+            false,
+            None,
+        )
+    };
+    let err = call("bogus").await.unwrap_err();
+    assert!(matches!(err, ServiceError::Unknown(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "Enum value `bogus` out of range: ['auto', 'sleep']"
+    );
+    assert!(cloud.take().is_empty());
+    call("sleep").await.unwrap();
+    let sent: Vec<Value> = cloud
+        .take()
+        .into_iter()
+        .filter(|s| s.method == "POST")
+        .map(|s| s.body.unwrap()["commands"].clone())
+        .collect();
+    assert_eq!(sent, vec![json!([{"code": "mode", "value": "sleep"}])]);
+}
+
+#[tokio::test]
+async fn overlapping_calls_send_a_command_once() {
+    let (base, cloud) = cloud().await;
+    let r = loaded(&base, &cloud).await;
+    cloud.take();
+    let call = || {
+        let data = json!({"entity_id": "switch.dry_child_lock"});
+        r.hass.call_service(
+            "switch",
+            "turn_on",
+            data.as_object().cloned().unwrap(),
+            None,
+            false,
+            None,
+        )
+    };
+    let (a, b) = tokio::join!(call(), call());
+    a.unwrap();
+    b.unwrap();
+    let posts = cloud
+        .take()
+        .into_iter()
+        .filter(|s| s.method == "POST")
+        .count();
+    assert_eq!(posts, 1);
+}
+
+#[tokio::test]
+async fn shadow_mode_never_refreshes_the_token() {
+    let (base, cloud) = cloud().await;
+    let hass = Hass::new();
+    hass.set_shadow();
+    let r = start_on(hass, &base, true);
+    until("loaded", || entry_state(&r) == Some(EntryState::Loaded)).await;
+    assert!(
+        !cloud
+            .take()
+            .iter()
+            .any(|s| s.path.starts_with("/v1.0/m/token/"))
+    );
+    let kept = r.store.get("tuya1").unwrap()["data"]["token_info"].clone();
+    assert_eq!(kept["refresh_token"], "refresh1");
+}
+
+#[tokio::test]
+async fn a_cancelled_call_still_keeps_the_refreshed_token() {
+    let (base, cloud) = cloud().await;
+    *cloud.slow_refresh.lock() = true;
+    let clock = ha_core::Clock::system();
+    let token = Token::from_value(&json!({
+        "t": clock.now().as_millisecond() - 3 * 3_600_000, "expire_time": 3600,
+        "uid": "uid", "access_token": "access1", "refresh_token": "refresh1"}));
+    let client = ha_http::Client::builder(crate::USER_AGENT).build().unwrap();
+    let api = Api::new(client, clock, base, token, false);
+    let kept = Arc::new(Mutex::new(None));
+    {
+        let kept = kept.clone();
+        api.on_token(move |t| *kept.lock() = Some(t.refresh_token.clone()));
+    }
+    let call = tokio::spawn({
+        let api = api.clone();
+        async move { api.get("/v1.0/m/life/users/homes", None).await }
+    });
+    until("refresh asked for", || {
+        cloud
+            .seen
+            .lock()
+            .iter()
+            .any(|s| s.path.starts_with("/v1.0/m/token/"))
+    })
+    .await;
+    // An automation restarted mid-call: Tuya has moved to the new pair.
+    call.abort();
+    until("new pair kept", || kept.lock().is_some()).await;
+    assert_eq!(kept.lock().as_deref(), Some("refresh2"));
+    assert_eq!(api.token().refresh_token, "refresh2");
+}
+
+#[test]
+fn a_push_writes_only_what_it_reported() {
+    let mut devices = HashMap::new();
+    devices.insert("d".to_owned(), Dev::default());
+    let msg = json!({"protocol": 4, "data": {"devId": "d",
+        "status": [{"code": "humidity_indoor", "value": 50}]}});
+    let (id, updated) = on_message(&mut devices, &msg).unwrap();
+    assert_eq!(id, "d");
+    let updated = updated.unwrap();
+    assert_eq!(updated, vec!["humidity_indoor".to_owned()]);
+    let switch = desc("switch", "child_lock", Kind::Switch { code: "child_lock" });
+    let sensor = desc(
+        "sensor",
+        "humidity",
+        Kind::Sensor {
+            code: "humidity_indoor",
+        },
+    );
+    let fan = desc("fan", "switch", Kind::Fan { switch: "switch" });
+    assert!(switch.skips(&updated));
+    assert!(!sensor.skips(&updated));
+    // `TuyaEntity._process_device_update`: always written.
+    assert!(!fan.skips(&updated));
+    // Online and offline carry no codes: everything is written.
+    let msg = json!({"protocol": 20, "data": {"bizCode": "offline", "bizData": {"devId": "d"}}});
+    assert_eq!(on_message(&mut devices, &msg), Some(("d".to_owned(), None)));
 }
