@@ -1,0 +1,11 @@
+- id: imported_probe
+  alias: Imported probe
+  triggers:
+    - trigger: state
+      entity_id: sensor.imported_probe
+      to: "on"
+  actions:
+    - action: system_log.write
+      data:
+        message: imported probe fired
+        level: warning

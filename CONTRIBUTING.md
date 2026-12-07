@@ -56,6 +56,14 @@ account. `HARS_DEV_HUE` does the same for Philips Hue: it is a base URL
 where a stand-in answers both as Hue's discovery service
 (`<base>/discovery`) and as every bridge (`<base>/<scheme>/<host>/…`).
 
+To see a change working in the real app, as a user would use it,
+[`.claude/skills/verify-hars/`](.claude/skills/verify-hars/SKILL.md) starts
+throwaway instances on their own ports and config dirs, then drives them
+through the official UI (Playwright), REST, WebSocket and the CLI, and keeps
+screenshots and transcripts as evidence. Its
+[feature map](.claude/skills/verify-hars/features/README.md) has a recipe for
+each user-facing feature. Update the recipe when you change what a user sees.
+
 CI also has a `docker` job: it builds the image, smoke-tests it, and runs the
 resource budget gate (`PERF_GATE=1 scripts/perf.sh`, see
 [docs/PERF.md](docs/PERF.md#budgets)). To run the same gate locally,

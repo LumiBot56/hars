@@ -1,0 +1,12 @@
+- id: verify_probe
+  alias: Verify probe
+  description: Writes a log line when sensor.verify_probe turns on.
+  triggers:
+    - trigger: state
+      entity_id: sensor.verify_probe
+      to: "on"
+  actions:
+    - action: system_log.write
+      data:
+        message: verify probe fired
+        level: warning
