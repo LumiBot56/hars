@@ -678,23 +678,38 @@ pub struct Shared {
     alive: Mutex<bool>,
     /// The SDK's `Filter`: the same commands to a device within 10 s are
     /// sent once. Only a command that was sent counts.
-    last_command: Mutex<HashMap<String, (Value, tokio::time::Instant)>>,
+    /// Each claim's number, so a failed send only takes back its own.
+    last_command: Mutex<HashMap<String, (Value, tokio::time::Instant, u64)>>,
+    claims: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
-    async fn send(&self, device: &str, commands: Value) -> Result<(), ServiceError> {
+    /// `send_commands`, on its own task as HA's executor job is: a caller
+    /// cancelled after the command was claimed doesn't stop it being sent.
+    async fn send(self: &Arc<Self>, device: &str, commands: Value) -> Result<(), ServiceError> {
+        let shared = self.clone();
+        let device = device.to_owned();
+        tokio::spawn(async move { shared.send_now(&device, commands).await })
+            .await
+            .unwrap_or_else(|e| Err(ServiceError::Failed(format!("Tuya command failed: {e}"))))
+    }
+
+    async fn send_now(&self, device: &str, commands: Value) -> Result<(), ServiceError> {
         let now = self.hass.clock().instant();
+        let claim = self
+            .claims
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             // Claimed before it is posted, as `Filter.call` does, so two
             // overlapping calls send it once.
             let mut last = self.last_command.lock();
-            if let Some((v, at)) = last.get(device)
+            if let Some((v, at, _)) = last.get(device)
                 && *v == commands
                 && now.saturating_duration_since(*at) < Duration::from_secs(10)
             {
                 return Ok(());
             }
-            last.insert(device.to_owned(), (commands.clone(), now));
+            last.insert(device.to_owned(), (commands.clone(), now, claim));
         }
         let sent = self
             .api
@@ -706,10 +721,7 @@ impl Shared {
         if let Err(e) = sent {
             // A command that wasn't sent may be tried again at once.
             let mut last = self.last_command.lock();
-            if last
-                .get(device)
-                .is_some_and(|(v, at)| *v == commands && *at == now)
-            {
+            if last.get(device).is_some_and(|(_, _, c)| *c == claim) {
                 last.remove(device);
             }
             return Err(ServiceError::Failed(format!("Tuya command failed: {e}")));
@@ -967,8 +979,38 @@ impl Ent {
 
 /// Python's `str()` of a list of strings.
 fn py_list(v: &[String]) -> String {
-    let items: Vec<String> = v.iter().map(|s| format!("'{s}'")).collect();
+    let items: Vec<String> = v.iter().map(|s| py_repr(s)).collect();
     format!("[{}]", items.join(", "))
+}
+
+/// Python's `repr()` of a string: single quotes unless it holds one and
+/// no double quote; backslashes and control characters escaped.
+fn py_repr(s: &str) -> String {
+    let q = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(q);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == q => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(q);
+    out
 }
 
 /// The entity as each component sees it.
@@ -1510,6 +1552,7 @@ pub async fn run(
         ),
         alive: Mutex::new(true),
         last_command: Mutex::default(),
+        claims: Default::default(),
     });
     let ents: Vec<Arc<Ent>> = {
         // One entry at a time, and none removed meanwhile.

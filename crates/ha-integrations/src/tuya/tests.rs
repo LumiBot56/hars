@@ -812,3 +812,60 @@ fn a_push_writes_only_what_it_reported() {
     let msg = json!({"protocol": 20, "data": {"bizCode": "offline", "bizData": {"devId": "d"}}});
     assert_eq!(on_message(&mut devices, &msg), Some(("d".to_owned(), None)));
 }
+
+#[tokio::test]
+async fn a_cancelled_call_still_sends_its_command() {
+    let (base, cloud) = cloud().await;
+    // The fake's new tokens are already stale, so every request refreshes
+    // first; a slow refresh leaves time to cancel before the command goes.
+    let r = start(&base, true);
+    until("loaded", || entry_state(&r) == Some(EntryState::Loaded)).await;
+    until("MQTT link asked for", || {
+        cloud.seen.lock().iter().any(|s| s.path == ACCESS_CONFIG)
+    })
+    .await;
+    *cloud.slow_refresh.lock() = true;
+    cloud.take();
+    let hass = r.hass.clone();
+    let call = tokio::spawn(async move {
+        let data = json!({"entity_id": "switch.dry_child_lock"});
+        hass.call_service(
+            "switch",
+            "turn_on",
+            data.as_object().cloned().unwrap(),
+            None,
+            false,
+            None,
+        )
+        .await
+    });
+    until("refresh asked for", || {
+        cloud
+            .seen
+            .lock()
+            .iter()
+            .any(|s| s.path.starts_with("/v1.0/m/token/"))
+    })
+    .await;
+    // An automation restarted mid-call, as HA's executor job, the command
+    // still goes.
+    call.abort();
+    until("command sent", || {
+        cloud
+            .seen
+            .lock()
+            .iter()
+            .any(|s| s.path.ends_with("/commands"))
+    })
+    .await;
+}
+
+#[test]
+fn strings_are_shown_as_python_shows_them() {
+    let list = |v: &[&str]| py_list(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    assert_eq!(list(&["auto", "sleep"]), "['auto', 'sleep']");
+    assert_eq!(list(&["kid's mode"]), r#"["kid's mode"]"#);
+    assert_eq!(list(&[r#"a'b"c"#]), r#"['a\'b"c']"#);
+    assert_eq!(list(&["a\\b\n"]), r"['a\\b\n']");
+    assert_eq!(list(&[]), "[]");
+}
