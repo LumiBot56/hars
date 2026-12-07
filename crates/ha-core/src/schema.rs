@@ -21,14 +21,22 @@ pub enum Kind {
     Boolean,
     /// `vol.All(vol.Coerce(int), vol.Range(...))`.
     Int(Range),
+    /// `vol.Coerce(int)` with arbitrary-precision fallback: coerces to JSON
+    /// integer when in `i64`/`u64` range, or canonical base-10 string when
+    /// beyond 64 bits (so entity range checks still format `str(value)` as HA).
+    BigInt,
     /// `vol.All(vol.Coerce(float), vol.Range(...))`.
     Float(Range),
     /// `cv.string`: a string, or a number turned into one.
     String,
     /// `vol.In([...])`.
     OneOf(&'static [&'static str]),
+    /// `cv.entity_id`: a single entity ID string, lowercased.
+    EntityId,
     /// `cv.comp_entity_ids`: see [`crate::ServiceCall::entity_ids`].
     EntityIds,
+    /// `vol.Any(...)`: first matching kind wins; otherwise the last error.
+    AnyOf(Vec<Kind>),
     /// `vol.All(cv.ensure_list, [kind])`: a single value becomes a list.
     List(Box<Kind>),
     /// `vol.All(vol.Coerce(int), vol.Clamp(min, max))`.
@@ -79,10 +87,14 @@ struct Field {
     kind: Kind,
 }
 
+/// Optional pre-validation transform (`vol.All(fn, schema)`).
+pub type PreValidateFn = fn(&ServiceData) -> Result<Option<ServiceData>, ServiceError>;
+
 /// A service's data schema. Like `vol.Schema`, unknown keys are rejected
 /// unless [`Schema::allow_extra`] is set.
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
+    pre_validate: Option<PreValidateFn>,
     fields: Vec<Field>,
     /// `vol.Exclusive` groups: (group name, keys).
     exclusive: Vec<(&'static str, &'static [&'static str])>,
@@ -150,18 +162,56 @@ impl Schema {
         self
     }
 
+    /// Run a pre-validation transform before checking schema fields
+    /// (`vol.All(pre, schema)`).
+    pub fn pre_validate(mut self, f: PreValidateFn) -> Self {
+        self.pre_validate = Some(f);
+        self
+    }
+
     /// Keep unknown keys instead of rejecting them (`extra=vol.ALLOW_EXTRA`).
     pub fn allow_extra(mut self) -> Self {
         self.allow_extra = true;
         self
     }
 
+    /// Validate `data` for a service call (`Hass::call_service`). Runs any
+    /// `pre_validate` transform in place on `data` (matching HA's mutating
+    /// pre-validators like `media_player._promote_media_fields`, whose
+    /// promotion appears in the `call_service` event while field coercions stay
+    /// handler-only).
+    pub fn validate_call(
+        &self,
+        data: &mut ServiceData,
+    ) -> Result<Option<ServiceData>, ServiceError> {
+        if let Some(pre) = self.pre_validate
+            && let Some(transformed) = pre(data)?
+        {
+            *data = transformed;
+        }
+        self.validate_fields(data)
+    }
+
     /// Validate `data`. Returns `Ok(None)` when it is valid as it is (the
     /// common case, which allocates nothing) or `Ok(Some(coerced))` when a
     /// value had to be coerced. Errors use voluptuous's wording.
     pub fn validate(&self, data: &ServiceData) -> Result<Option<ServiceData>, ServiceError> {
+        let mut owned: Option<ServiceData> = None;
+        if let Some(pre) = self.pre_validate
+            && let Some(transformed) = pre(data)?
+        {
+            owned = Some(transformed);
+        }
+        let view = owned.as_ref().unwrap_or(data);
+        match self.validate_fields(view)? {
+            Some(coerced) => Ok(Some(coerced)),
+            None => Ok(owned),
+        }
+    }
+
+    fn validate_fields(&self, data: &ServiceData) -> Result<Option<ServiceData>, ServiceError> {
         let invalid = |msg: String| Err(ServiceError::Invalid(msg));
-        let mut coerced: Vec<(&str, Value)> = Vec::new();
+        let mut coerced: Vec<(&'static str, Value)> = Vec::new();
         let mut drop_metadata = false;
         if let Some(keys) = self.at_least_one
             && !data.keys().any(|k| keys.contains(&k.as_str()))
@@ -195,12 +245,16 @@ impl Schema {
                     }
                     Err((msg, Some(i))) => return invalid(format!("{msg} @ data['{key}'][{i}]")),
                 }
-            } else if self.entity_service && TARGET_KEYS.contains(&key) {
-                match check_target(key, value) {
-                    Ok(Some(v)) => coerced.push((key, v)),
+            } else if self.entity_service
+                && let Some(&target_key) = TARGET_KEYS.iter().find(|&&k| k == key)
+            {
+                match check_target(target_key, value) {
+                    Ok(Some(v)) => coerced.push((target_key, v)),
                     Ok(None) => {}
                     Err((msg, _)) => {
-                        return invalid(format!("{msg} for dictionary value @ data['{key}']"));
+                        return invalid(format!(
+                            "{msg} for dictionary value @ data['{target_key}']"
+                        ));
                     }
                 }
             } else if self.entity_service && key == "metadata" && value.is_object() {
@@ -256,6 +310,7 @@ fn check(kind: &Kind, value: &Value) -> Checked {
                 "0" | "false" | "no" | "off" | "disable" => Ok(Some(Value::Bool(false))),
                 other => err(format!("invalid boolean value {other}")),
             },
+            Value::Null => err("invalid boolean value None".into()),
             other => err(format!("invalid boolean value {other}")),
         },
         Kind::Int(range) => {
@@ -287,13 +342,46 @@ fn check(kind: &Kind, value: &Value) -> Checked {
                 _ => Err(expected()),
             }
         }
+        Kind::BigInt => {
+            let expected = || ("expected int".to_owned(), None);
+            match value {
+                Value::Number(n) => {
+                    if n.is_i64() || n.is_u64() {
+                        return Ok(None);
+                    }
+                    let Some(f) = n.as_f64().filter(|f| f.is_finite()) else {
+                        return Err(expected());
+                    };
+                    let t = f.trunc();
+                    if t >= i64::MIN as f64 && t < i64::MAX as f64 {
+                        return Ok(Some(Value::from(t as i64)));
+                    }
+                    if t >= 0.0 && t < u64::MAX as f64 {
+                        return Ok(Some(Value::from(t as u64)));
+                    }
+                    Ok(Some(Value::String(format!("{t:.0}"))))
+                }
+                Value::Bool(b) => Ok(Some(Value::from(i64::from(*b)))),
+                Value::String(s) => {
+                    let canonical = parse_python_big_int(s).ok_or_else(expected)?;
+                    if let Ok(i) = canonical.parse::<i64>() {
+                        Ok(Some(Value::from(i)))
+                    } else if let Ok(u) = canonical.parse::<u64>() {
+                        Ok(Some(Value::from(u)))
+                    } else {
+                        Ok(Some(Value::String(canonical)))
+                    }
+                }
+                _ => Err(expected()),
+            }
+        }
         Kind::Float(range) => {
             let (n, changed) = match value {
                 Value::Number(n) => (n.as_f64().unwrap_or(0.0), false),
                 Value::Bool(b) => (f64::from(u8::from(*b)), true),
-                Value::String(s) => match s.trim().parse::<f64>() {
-                    Ok(f) => (f, true),
-                    Err(_) => return err("expected float".into()),
+                Value::String(s) => match parse_python_float(s) {
+                    Some(f) => (f, true),
+                    None => return err("expected float".into()),
                 },
                 _ => return err("expected float".into()),
             };
@@ -324,7 +412,50 @@ fn check(kind: &Kind, value: &Value) -> Checked {
                 err(format!("value must be one of [{}]", list.join(", ")))
             }
         },
+        Kind::EntityId => {
+            let coerced_str = match check(&Kind::String, value)? {
+                Some(Value::String(s)) => Some(s),
+                _ => None,
+            };
+            let raw = coerced_str
+                .as_deref()
+                .or_else(|| value.as_str())
+                .unwrap_or_default();
+            // Fast path: avoid allocating when already lowercase ASCII.
+            if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                if !crate::valid_entity_id(raw) {
+                    return err(format!("Entity ID {raw} is an invalid entity ID"));
+                }
+                return Ok(coerced_str.map(Value::String));
+            }
+            let lower = raw.to_lowercase();
+            if !crate::valid_entity_id(&lower) {
+                return err(format!("Entity ID {raw} is an invalid entity ID"));
+            }
+            if coerced_str.is_some() || lower != raw {
+                Ok(Some(Value::String(lower)))
+            } else {
+                Ok(None)
+            }
+        }
         Kind::EntityIds => check_target("entity_id", value),
+        Kind::AnyOf(kinds) => {
+            // Voluptuous `Any` keeps the deepest error, and the first error on ties.
+            let mut best: Option<(String, Option<usize>)> = None;
+            for k in kinds {
+                match check(k, value) {
+                    Ok(v) => return Ok(v),
+                    Err(e) => {
+                        let deeper =
+                            matches!((&best, &e.1), (None, _) | (Some((_, None)), Some(_)));
+                        if deeper {
+                            best = Some(e);
+                        }
+                    }
+                }
+            }
+            Err(best.unwrap_or_else(|| ("not a valid value".to_owned(), None)))
+        }
         Kind::StrictBool => match value {
             Value::Bool(_) => Ok(None),
             _ => err("expected bool".into()),
@@ -379,8 +510,8 @@ fn check(kind: &Kind, value: &Value) -> Checked {
             let n = match value {
                 Value::Number(n) => n.as_f64().unwrap_or(0.0),
                 Value::Bool(b) => f64::from(u8::from(*b)),
-                Value::String(s) => match s.trim().parse::<f64>() {
-                    Ok(f) if !f.is_nan() => f,
+                Value::String(s) => match parse_python_float(s) {
+                    Some(f) if !f.is_nan() => f,
                     _ => return err("expected float".into()),
                 },
                 _ => return err("expected float".into()),
@@ -456,31 +587,105 @@ fn check_target(key: &str, value: &Value) -> Checked {
     }
 }
 
+/// Python 3.14 Unicode decimal digit (`Nd`) block starts; each block spans 10
+/// consecutive code points representing `0..=9`.
+const UNICODE_DECIMAL_STARTS: [u32; 76] = [
+    0x0030, 0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
+    0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80,
+    0x1A90, 0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0,
+    0xFF10, 0x104A0, 0x10D30, 0x10D40, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450,
+    0x114D0, 0x11650, 0x116C0, 0x116D0, 0x116DA, 0x11730, 0x118E0, 0x11950, 0x11BF0, 0x11C50,
+    0x11D50, 0x11DA0, 0x11F50, 0x16130, 0x16A60, 0x16AC0, 0x16B50, 0x16D70, 0x1CCF0, 0x1D7CE,
+    0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E5F1, 0x1E950, 0x1FBF0,
+];
+
+fn unicode_decimal_digit(c: char) -> Option<u8> {
+    if c.is_ascii_digit() {
+        return Some(c as u8 - b'0');
+    }
+    let cp = c as u32;
+    let idx = UNICODE_DECIMAL_STARTS.partition_point(|&start| start <= cp);
+    if idx == 0 {
+        return None;
+    }
+    let delta = cp - UNICODE_DECIMAL_STARTS[idx - 1];
+    (delta < 10).then_some(delta as u8)
+}
+
+/// Normalize Python's `int(str)` (surrounding whitespace, optional sign,
+/// Unicode decimal digits with single `_` separators) into canonical base-10
+/// ASCII (`"0"`, `"-42"`, `"18446744073709551616"`).
+fn parse_python_big_int(s: &str) -> Option<String> {
+    let t = s.trim();
+    let (neg, digits) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, t)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(digits.len() + usize::from(neg));
+    let mut prev_underscore = true; // disallows leading `_`
+    for c in digits.chars() {
+        if c == '_' {
+            if prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+        } else {
+            let d = unicode_decimal_digit(c)?;
+            out.push((b'0' + d) as char);
+            prev_underscore = false;
+        }
+    }
+    if prev_underscore {
+        return None;
+    }
+    let trimmed = out.trim_start_matches('0');
+    if trimmed.is_empty() {
+        Some("0".into())
+    } else if neg {
+        Some(format!("-{trimmed}"))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 /// Whether `int(str)` accepts `s`, whatever its size.
 fn is_python_int(s: &str) -> bool {
+    parse_python_big_int(s).is_some()
+}
+
+/// Python's `float(str)`: surrounding whitespace, optional sign, and single
+/// `_` separators strictly between ASCII digits.
+fn parse_python_float(s: &str) -> Option<f64> {
     let t = s.trim();
-    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-    !digits.is_empty()
-        && !digits.starts_with('_')
-        && !digits.ends_with('_')
-        && !digits.contains("__")
-        && digits.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    if !t.contains('_') {
+        return t.parse::<f64>().ok();
+    }
+    let bytes = t.as_bytes();
+    let mut cleaned = String::with_capacity(t.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'_' {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+            if !(prev_digit && next_digit) {
+                return None;
+            }
+        } else {
+            cleaned.push(b as char);
+        }
+    }
+    cleaned.parse::<f64>().ok()
 }
 
 /// Python's `int(str)`: surrounding whitespace, an optional sign, and
-/// digits with single `_` separators.
+/// Unicode decimal digits with single `_` separators.
 fn parse_python_int(s: &str) -> Option<i128> {
-    let t = s.trim();
-    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-    let ok = !digits.is_empty()
-        && !digits.starts_with('_')
-        && !digits.ends_with('_')
-        && !digits.contains("__")
-        && digits.bytes().all(|b| b.is_ascii_digit() || b == b'_');
-    if !ok {
-        return None;
-    }
-    t.replace('_', "").parse().ok()
+    parse_python_big_int(s)?.parse().ok()
 }
 
 fn int_in_range(n: i128, range: &Range) -> Result<(), String> {
@@ -797,6 +1002,18 @@ mod tests {
             err(&b, json!({ "b": " BAD " })),
             "invalid boolean value bad for dictionary value @ data['b']"
         );
+        // Python underscore float literals coerce like `float("1_0") == 10.0`.
+        let out = f
+            .validate(&data(json!({ "f": "1_0.5_0" })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["f"], json!(10.5));
+        for bad in ["_1", "1_", "1__0", "1._5", "1_.5"] {
+            assert!(
+                f.validate(&data(json!({ "f": bad }))).is_err(),
+                "{bad} should be rejected"
+            );
+        }
     }
 
     /// Each against voluptuous 0.15.2 with HA's light schema.
@@ -929,5 +1146,101 @@ mod tests {
         ] {
             assert_eq!(bad(v.clone()), msg, "{v}");
         }
+    }
+
+    #[test]
+    fn entity_id_any_of_and_pre_validate() {
+        fn promote(data: &ServiceData) -> Result<Option<ServiceData>, ServiceError> {
+            let Some(Value::Object(inner)) = data.get("nested") else {
+                return Ok(None);
+            };
+            let mut out = data.clone();
+            if let Some(v) = inner.get("target") {
+                out.insert("target".into(), v.clone());
+            }
+            out.remove("nested");
+            Ok(Some(out))
+        }
+
+        let schema = Schema::entity_service()
+            .pre_validate(promote)
+            .required("target", Kind::EntityId)
+            .optional(
+                "mode",
+                Kind::AnyOf(vec![Kind::Boolean, Kind::Enum("Mode", &["add", "play"])]),
+            );
+
+        let coerced = schema
+            .validate(&data(json!({
+                "entity_id": "media_player.tv",
+                "nested": {"target": "media_player.Kitchen"},
+                "mode": "add"
+            })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(coerced["target"], json!("media_player.kitchen"));
+        assert!(!coerced.contains_key("nested"));
+
+        let coerced_bool = schema
+            .validate(&data(json!({
+                "entity_id": "media_player.tv",
+                "target": "media_player.kitchen",
+                "mode": "on"
+            })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(coerced_bool["mode"], json!(true));
+
+        assert_eq!(
+            err(
+                &schema,
+                json!({"entity_id": "media_player.tv", "target": "not_valid"})
+            ),
+            "Entity ID not_valid is an invalid entity ID for dictionary value @ data['target']"
+        );
+        assert_eq!(
+            err(
+                &schema,
+                json!({"entity_id": "media_player.tv", "target": "media_player.tv", "mode": "bogus"})
+            ),
+            "invalid boolean value bogus for dictionary value @ data['mode']"
+        );
+        assert_eq!(
+            err(
+                &schema,
+                json!({"entity_id": "media_player.tv", "target": "media_player.tv", "mode": null})
+            ),
+            "invalid boolean value None for dictionary value @ data['mode']"
+        );
+
+        // Unicode digits and Unicode casefolding match HA's `cv.entity_id`.
+        let uni = schema
+            .validate(&data(json!({
+                "entity_id": "media_player.tv",
+                "target": "media_player.tv\u{0661}"
+            })))
+            .unwrap();
+        assert_eq!(uni, None);
+        let kelvin = schema
+            .validate(&data(json!({
+                "entity_id": "media_player.tv",
+                "target": "media_player.\u{212a}"
+            })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(kelvin["target"], json!("media_player.k"));
+
+        // `validate_call` promotes in place on `data` while keeping field coercions separate.
+        let mut call_data = data(json!({
+            "entity_id": "media_player.tv",
+            "nested": {"target": "media_player.Kitchen"},
+            "mode": "on"
+        }));
+        let coerced = schema.validate_call(&mut call_data).unwrap().unwrap();
+        assert_eq!(call_data["target"], json!("media_player.Kitchen"));
+        assert_eq!(call_data["mode"], json!("on"));
+        assert!(!call_data.contains_key("nested"));
+        assert_eq!(coerced["target"], json!("media_player.kitchen"));
+        assert_eq!(coerced["mode"], json!(true));
     }
 }

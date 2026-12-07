@@ -110,6 +110,11 @@ address, and give your LIFX bulbs a fixed address in your router's settings
 so hars keeps finding them. Home Assistant in Docker Desktop has the same
 limit.
 
+**Or run it natively, without Docker.** Build hars from source and run it
+straight on your Mac. It then uses your Mac's own network, so finding devices
+on your LAN works as it does on Linux. You start it and upgrade it yourself.
+The steps are in [the install details](docs/INSTALL.md#natively-on-macos-without-docker).
+
 ### Windows
 
 Open **PowerShell** from the Start menu and run:
@@ -173,6 +178,7 @@ The [roadmap](docs/ROADMAP.md) tracks every item.
 | Philips Hue (`hue`) | Lights, rooms and zones, scenes, and motion, temperature, light-level, and battery sensors | **Settings > Devices & services > Add integration**, or import |
 | LIFX (`lifx`) | Colour and white bulbs, with identify and restart buttons | **Settings > Devices & services > Add integration**, or import |
 | SwitchBot Cloud (`switchbot_cloud`) | Bot, Hub 2 temperature and humidity, and an infrared air conditioner | **Settings > Devices & services > Add integration**, or import |
+| MQTT (`mqtt`) | Sensors and binary sensors that devices announce over MQTT (Zigbee2MQTT, Tasmota), and `mqtt.publish` | Import |
 | Weather (`met`) | The forecast for your home from met.no | Set during setup |
 | Sun (`sun`) | Sunrise, sunset, and the sun's position | On by default |
 | Companion app (`mobile_app`) | Your iPhone's sensors and location, and notifications to it | Log in from the app |
@@ -181,7 +187,8 @@ The [roadmap](docs/ROADMAP.md) tracks every item.
 "Import" means the integration comes across when you
 [move from Home Assistant](#move-from-home-assistant).
 
-MQTT, ESPHome, and zigbee2mqtt are planned.
+The other MQTT entity types (switches, lights and so on), ESPHome, and
+adding MQTT from the UI are planned.
 [Supported and planned integrations](docs/INTEGRATIONS.md) has the full
 list, the limits of each integration, and how to ask for a new one.
 
@@ -270,7 +277,8 @@ commands.
 
 - **The command says Docker isn't running.** Open your Docker app (Docker
   Desktop, OrbStack, or colima on a Mac; Docker Desktop on Windows) and wait
-  until it says that it is running. Paste the command again.
+  until it says that it is running. Paste the command again. On a Mac you
+  can also [skip Docker](docs/INSTALL.md#natively-on-macos-without-docker).
 - **The page doesn't load from another device.** Use the address with
   numbers that the installer printed, not `localhost`. Check that both
   devices are on the same network. On Windows, allow Docker Desktop through

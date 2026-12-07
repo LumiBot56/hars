@@ -5,24 +5,32 @@ pub mod button;
 pub mod climate;
 pub mod components;
 pub mod config_entries;
+pub mod cover;
 pub mod fan;
 pub mod flow;
 pub mod hue;
 pub mod humidifier;
 pub mod lifx;
 pub mod light;
+pub mod lock;
+pub mod media_player;
 pub mod met;
 pub mod mobile_app;
+pub mod mqtt;
 pub mod naming;
+pub mod notify;
 pub mod num;
 pub mod number;
 pub mod onboarding;
+pub mod plugin;
+pub mod remote;
 pub mod scene;
 pub mod select;
 pub(crate) mod sensor;
 pub mod sun;
 pub mod switch;
 pub mod switchbot_cloud;
+pub mod vacuum;
 pub mod weather;
 
 use ha_core::Hass;
@@ -37,6 +45,7 @@ pub const SUPPORTED: &[&str] = &[
     hue::DOMAIN,
     switchbot_cloud::DOMAIN,
     lifx::DOMAIN,
+    mqtt::DOMAIN,
 ];
 
 /// The config flow `VERSION` of every integration `hars` runs (and of
@@ -50,6 +59,10 @@ pub const ENTRY_VERSION: u64 = 1;
 /// (`migration_error`), and neither does `hars`. A newer `minor_version`
 /// is compatible by Home Assistant's rule, and runs.
 pub fn entry_too_new(entry: &Map<String, Value>) -> bool {
+    // `mqtt`'s flow writes version 2.1, and its migration takes 1.x.
+    if entry.get("domain").and_then(Value::as_str) == Some(mqtt::DOMAIN) {
+        return mqtt::entry_too_new(entry);
+    }
     entry
         .get("version")
         .and_then(Value::as_u64)
@@ -207,6 +220,24 @@ pub(crate) fn spawn_switchbot(
     ))
 }
 
+/// Start an `mqtt` entry. `store` is where it is stored, for its
+/// migrations.
+pub(crate) fn spawn_mqtt(
+    components: &Arc<components::Components>,
+    entry: Map<String, Value>,
+    store: Option<Arc<config_entries::ConfigEntries>>,
+    status: config_entries::Status,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(mqtt::run(
+        components.clone(),
+        entry,
+        store,
+        mqtt::client::tcp(),
+        components.hass().setup_guard(),
+        status,
+    ))
+}
+
 /// A fresh install (no `core.config_entries` file) gets the entries HA's
 /// default configuration imports at its first start: `sun`'s (`sun`'s
 /// `async_setup` runs its import flow when it has no entry). Saved like
@@ -331,6 +362,18 @@ pub fn start(
         }));
         running.extend(lifx::COMPONENTS);
     }
+    // `single_config_entry`: one client.
+    if let Some(entry) = enabled(mqtt::DOMAIN).next().cloned() {
+        let entry_id = field(&entry, "entry_id").unwrap_or_default();
+        let status = match store {
+            Some(store) => config_entries::Status::new(store.clone(), &entry_id),
+            None => config_entries::Status::none(),
+        };
+        tasks.push(Running::start(&entry_id, status, |status| {
+            spawn_mqtt(&components, entry, store.cloned(), status)
+        }));
+        running.extend(mqtt::COMPONENTS);
+    }
     running.sort_unstable();
     running.dedup();
     Started {
@@ -339,6 +382,77 @@ pub fn start(
         components,
         tasks,
     }
+}
+
+/// Start enabled config entries belonging to installed plugins. Returns the
+/// plugin domains that were started (for `get_config`'s `components`), and
+/// appends their tasks to `tasks`.
+pub fn start_plugin_entries(
+    plugins: &Arc<plugin::PluginManager>,
+    components: &Arc<components::Components>,
+    entries: Option<&[Map<String, Value>]>,
+    store: Option<&Arc<config_entries::ConfigEntries>>,
+    tasks: &mut Vec<Running>,
+) -> Vec<String> {
+    let mut started = Vec::new();
+    for entry in entries.unwrap_or_default() {
+        let disabled = entry.get("disabled_by").is_some_and(|d| !d.is_null());
+        if disabled || config_entries::ignored(entry) {
+            continue;
+        }
+        let Some(domain) = entry.get("domain").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(installed) = plugins.get(domain) else {
+            continue;
+        };
+        let max_ver = u64::from(installed.manifest.capabilities.config_entry_version);
+        if entry
+            .get("version")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > max_ver)
+        {
+            let title = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            tracing::error!(
+                "Migration handler not found for plugin entry {title} for {domain} (version > {max_ver})"
+            );
+            continue;
+        }
+        let entry_id = entry
+            .get("entry_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let status = match store {
+            Some(store) => config_entries::Status::new(store.clone(), &entry_id),
+            None => config_entries::Status::none(),
+        };
+        let entry_clone = entry.clone();
+        let mut spawned = false;
+        let running = Running::start(&entry_id, status, |status| {
+            if let Some(handle) = plugins.spawn_entry(domain, components, entry_clone, status) {
+                spawned = true;
+                handle
+            } else {
+                tokio::spawn(async {})
+            }
+        });
+        if spawned {
+            tasks.push(running);
+            if !started.iter().any(|d| d == domain) {
+                started.push(domain.to_owned());
+            }
+            for ed in &installed.manifest.capabilities.entity_domains {
+                if !started.iter().any(|d| d == ed) {
+                    started.push(ed.clone());
+                }
+            }
+        }
+    }
+    started
 }
 
 #[cfg(test)]

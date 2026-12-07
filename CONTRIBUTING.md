@@ -56,6 +56,14 @@ account. `HARS_DEV_HUE` does the same for Philips Hue: it is a base URL
 where a stand-in answers both as Hue's discovery service
 (`<base>/discovery`) and as every bridge (`<base>/<scheme>/<host>/…`).
 
+To see a change working in the real app, as a user would use it,
+[`.claude/skills/verify-hars/`](.claude/skills/verify-hars/SKILL.md) starts
+throwaway instances on their own ports and config dirs, then drives them
+through the official UI (Playwright), REST, WebSocket and the CLI, and keeps
+screenshots and transcripts as evidence. Its
+[feature map](.claude/skills/verify-hars/features/README.md) has a recipe for
+each user-facing feature. Update the recipe when you change what a user sees.
+
 CI also has a `docker` job: it builds the image, smoke-tests it, and runs the
 resource budget gate (`PERF_GATE=1 scripts/perf.sh`, see
 [docs/PERF.md](docs/PERF.md#budgets)). To run the same gate locally,
@@ -89,7 +97,7 @@ resource budget gate (`PERF_GATE=1 scripts/perf.sh`, see
   `automation_templates.py`, `automation_reload.py`, `yaml_dump.py`,
   `automation_editor.py`, `entity_registry_ws.py`, `config_flow.py`,
   `hue_flow.py`, `hue_rows.py`, `lifx_flow.py`, `lifx_rows.py`,
-  `lifx_products.py` and
+  `lifx_products.py`, `mqtt.py` and
   `import_releases.py`, which also runs later releases' code,
   so far); the sets made before that rule have none yet
   and are listed there as a backlog. The rules, a skeleton

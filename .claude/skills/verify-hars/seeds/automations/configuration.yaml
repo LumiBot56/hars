@@ -1,0 +1,3 @@
+# Verification seed: the automation lines of the configuration.yaml Home
+# Assistant writes on first start (hars writes none).
+automation: !include automations.yaml

@@ -32,7 +32,7 @@ Ten crates in `crates/`. `ha-server` builds the only binary, `hars`.
 | `ha-http` | The one outbound HTTP(S) client: HTTP/1.1, rustls with compiled-in roots, timeouts, redirects as aiohttp follows them (no `Authorization`, `Cookie` or `Proxy-Authorization` to another origin), server-sent events | `aiohttp` client session |
 | `ha-recorder` | History: an append-only segment log, its intake, retention, and the history and logbook queries | `components/recorder`, `history`, `logbook` |
 | `ha-components` | Built-in `zone` and `person`; new entity ids for them (with `ha_core::slugify`, re-exported here) | `components/zone`, `components/person` |
-| `ha-integrations` | Config entries; the shared entity components (`light`, `switch`, `scene`, `button`, `climate`, `humidifier`, `fan`, `number`, `select`, `weather`); every integration (`sun`, `met`, `hue`, `lifx`, `switchbot_cloud`, `mobile_app`); config flows (`flow`: the engine, and `switchbot_cloud`'s, `hue`'s and `lifx`'s); the config flows onboarding starts (`met`'s) | `config_entries.py`, `data_entry_flow.py`, `components/<domain>`, `components/onboarding/views.py` |
+| `ha-integrations` | Config entries; the shared entity components (`light`, `switch`, `scene`, `button`, `climate`, `humidifier`, `vacuum`, `select`, `number`, `cover`, `lock`, `fan`, `media_player`, `remote`, `notify`, `weather`); every integration (`sun`, `met`, `hue`, `lifx`, `switchbot_cloud`, `mobile_app`, `mqtt`); out-of-process plugins (`plugin`); config flows (`flow`: the engine, and `switchbot_cloud`'s, `hue`'s and `lifx`'s); the config flows onboarding starts (`met`'s) | `config_entries.py`, `data_entry_flow.py`, `components/<domain>`, `components/onboarding/views.py` |
 | `ha-automation` | YAML automations: triggers, conditions, actions, modes | `components/automation`, `helpers/script.py` |
 | `ha-api` | Everything served over HTTP: REST, WebSocket, auth views, the companion app's webhook, the frontend, brands | `components/api`, `websocket_api`, `http`, `frontend`, `auth` views |
 | `ha-server` | The `hars` binary: start-up wiring, signals, the allocator, the `auth add` and `import` commands, shadow mode's log | `__main__.py`, `bootstrap.py` |
@@ -588,8 +588,10 @@ and to the diagram above in the same pull request.
 
 - **Feature-gating integrations.** All integrations are compiled in today
   and there are no Cargo features. [PERF.md](PERF.md#rules) says when that
-  changes. Third-party integrations (WASM or out-of-process) are not
-  planned before the MVP.
+  changes. Third-party integrations run out-of-process over NDJSON JSON-RPC
+  (`ha_integrations::plugin`, [ADR 0011](adr/0011-plugin-system.md)): static
+  binaries over `stdio` or sidecar containers over Unix sockets, managed via
+  the built-in `hars_plugins` config flow or `hars plugin` CLI.
 - **State map.** One `RwLock` today. Sharded or lock-free maps (`papaya`,
   `scc`) are worth a benchmark once a realistic many-writer workload exists.
 - **Attribute storage.** `serde_json::Map` today; a compact typed
