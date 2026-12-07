@@ -1,0 +1,5 @@
+# Verification seed: the shape of a Home Assistant 2026.6 config folder.
+# `hars-verify` copies it and adds the login with `hars auth add`, which
+# writes HA's own auth files.
+default_config:
+automation: !include automations.yaml

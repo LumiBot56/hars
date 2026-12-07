@@ -332,9 +332,17 @@ fn entry_state(r: &Running) -> Option<EntryState> {
     r.store.runtime("tuya1").map(|rt| rt.state)
 }
 
-async fn loaded(base: &str) -> Running {
+const ACCESS_CONFIG: &str = "/v1.0/m/life/ha/access/config";
+
+/// A loaded entry whose MQTT link has been asked for: that request comes
+/// after set-up, and would otherwise land among a test's own requests.
+async fn loaded(base: &str, cloud: &Cloud) -> Running {
     let r = start(base, false);
     until("loaded", || entry_state(&r) == Some(EntryState::Loaded)).await;
+    until("MQTT link asked for", || {
+        cloud.seen.lock().iter().any(|s| s.path == ACCESS_CONFIG)
+    })
+    .await;
     r
 }
 
@@ -362,7 +370,7 @@ fn crypto_matches_the_sdk() {
 #[tokio::test]
 async fn setup_matches_ha() {
     let (base, cloud) = cloud().await;
-    let r = loaded(&base).await;
+    let r = loaded(&base, &cloud).await;
     let want = vector("setup");
     assert_eq!(states(&r.hass), want["states"]);
     // The registry rows HA made, field by field.
@@ -405,7 +413,7 @@ async fn setup_matches_ha() {
         .take()
         .into_iter()
         .map(|s| s.path)
-        .filter(|p| p != "/v1.0/m/life/ha/access/config")
+        .filter(|p| p != ACCESS_CONFIG)
         .collect();
     let want_paths: Vec<String> = want["requests"]
         .as_array()
@@ -420,7 +428,7 @@ async fn setup_matches_ha() {
 #[tokio::test]
 async fn services_match_ha() {
     let (base, cloud) = cloud().await;
-    let r = loaded(&base).await;
+    let r = loaded(&base, &cloud).await;
     for step in vector("services").as_array().unwrap() {
         let call = &step["call"];
         let (domain, service) = (call[0].as_str().unwrap(), call[1].as_str().unwrap());
@@ -518,7 +526,7 @@ async fn pushes_match_ha_and_a_dropped_link_reconnects() {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let (url, mut topics) = broker(rx).await;
     *cloud.broker.lock() = url;
-    let r = loaded(&base).await;
+    let r = loaded(&base, &cloud).await;
     let want = vector("setup")["topics"].clone();
     assert_eq!(json!(topics.recv().await.unwrap()), want);
     for (i, step) in vector("pushes").as_array().unwrap().iter().enumerate() {
@@ -535,7 +543,7 @@ async fn pushes_match_ha_and_a_dropped_link_reconnects() {
     let configs = cloud
         .take()
         .iter()
-        .filter(|s| s.path == "/v1.0/m/life/ha/access/config")
+        .filter(|s| s.path == ACCESS_CONFIG)
         .count();
     assert_eq!(configs, 2);
 }
@@ -597,7 +605,7 @@ async fn an_expired_token_is_refreshed_and_kept() {
 #[tokio::test]
 async fn the_same_command_is_sent_once_unless_it_failed() {
     let (base, cloud) = cloud().await;
-    let r = loaded(&base).await;
+    let r = loaded(&base, &cloud).await;
     let data = || {
         json!({"entity_id": "switch.dry_child_lock"})
             .as_object()

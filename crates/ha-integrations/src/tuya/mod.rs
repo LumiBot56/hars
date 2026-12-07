@@ -924,11 +924,6 @@ impl Ent {
             .await
     }
 
-    fn not_supported(&self, service: &str) -> BoxFuture<'_> {
-        let e = ServiceError::not_supported(self.d.domain, service, self.entity_id.as_str());
-        Box::pin(async move { Err(e) })
-    }
-
     fn with_dev<T>(&self, f: impl FnOnce(&Dev) -> T) -> Option<T> {
         self.shared.devices.lock().get(&self.device).map(f)
     }
@@ -1012,26 +1007,14 @@ impl crate::fan::Fan for As {
     fn is_on(&self) -> bool {
         self.0.is_on()
     }
-    fn turn_on(&self, _percentage: Option<i64>, _preset: Option<String>) -> BoxFuture<'_> {
+    fn turn_on(&self, _percentage: Option<u8>, _preset: Option<&str>) -> BoxFuture<'_> {
         Box::pin(self.0.turn(true))
     }
     fn turn_off(&self) -> BoxFuture<'_> {
         Box::pin(self.0.turn(false))
     }
-    // The fan advertises on/off only, so the component refuses these
-    // before they get here.
-    fn set_percentage(&self, _: i64) -> BoxFuture<'_> {
-        self.0.not_supported("set_percentage")
-    }
-    fn set_preset_mode(&self, _: &str) -> BoxFuture<'_> {
-        self.0.not_supported("set_preset_mode")
-    }
-    fn oscillate(&self, _: bool) -> BoxFuture<'_> {
-        self.0.not_supported("oscillate")
-    }
-    fn set_direction(&self, _: &str) -> BoxFuture<'_> {
-        self.0.not_supported("set_direction")
-    }
+    // The fan advertises on/off only, so the component refuses the other
+    // services before they get here.
 }
 
 impl crate::number::Number for As {

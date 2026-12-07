@@ -52,14 +52,25 @@ pub fn domain_unrecorded(domain: &str) -> &'static [&'static str] {
             "available_modes",
             "target_humidity_step",
         ],
-        // `fan/__init__.py` FanEntity.
-        "fan" => &["preset_modes"],
-        // `number/__init__.py` NumberEntity.
-        "number" => &["min", "max", "step", "mode"],
-        // `select/__init__.py` SelectEntity.
-        "select" => &["options"],
         // `sensor/__init__.py` SensorEntity.
         "sensor" => &["options"],
+        // `select/__init__.py` SelectEntity.
+        "select" => &["options"],
+        // `number/__init__.py` NumberEntity.
+        "number" => &["min", "max", "step", "mode"],
+        // `fan/__init__.py` FanEntity.
+        "fan" => &["preset_modes"],
+        // `vacuum/__init__.py` StateVacuumEntity.
+        "vacuum" => &["fan_speed_list"],
+        // `media_player/__init__.py` MediaPlayerEntity.
+        "media_player" => &[
+            "entity_picture_local",
+            "entity_picture",
+            "source_list",
+            "media_position_updated_at",
+            "media_position",
+            "sound_mode_list",
+        ],
         // `automation/__init__.py` BaseAutomationEntity.
         "automation" => &["last_triggered", "mode", "current", "max", "id"],
         // `person/__init__.py` Person.
@@ -153,6 +164,36 @@ mod tests {
         let sensor = hass.unrecorded(&EntityId::parse("sensor.x").unwrap());
         assert!(sensor.excludes("options") && sensor.excludes("restored"));
         assert!(!sensor.excludes("unit_of_measurement"));
+        let vacuum = hass.unrecorded(&EntityId::parse("vacuum.roborock").unwrap());
+        assert!(vacuum.excludes("fan_speed_list"));
+        assert!(!vacuum.excludes("fan_speed"));
+        let select = hass.unrecorded(&EntityId::parse("select.mode").unwrap());
+        assert!(select.excludes("options"));
+        let number = hass.unrecorded(&EntityId::parse("number.volume").unwrap());
+        for attr in ["min", "max", "step", "mode"] {
+            assert!(number.excludes(attr));
+        }
+        let fan = hass.unrecorded(&EntityId::parse("fan.bedroom").unwrap());
+        assert!(fan.excludes("preset_modes"));
+        assert!(!fan.excludes("percentage"));
+        let cover = hass.unrecorded(&EntityId::parse("cover.blinds").unwrap());
+        assert!(cover.domain.is_empty());
+        let lock = hass.unrecorded(&EntityId::parse("lock.front").unwrap());
+        assert!(lock.domain.is_empty());
+        let mp = hass.unrecorded(&EntityId::parse("media_player.tv").unwrap());
+        for attr in [
+            "entity_picture",
+            "entity_picture_local",
+            "media_position",
+            "media_position_updated_at",
+            "sound_mode_list",
+            "source_list",
+        ] {
+            assert!(mp.excludes(attr), "{attr}");
+        }
+        assert!(!mp.excludes("volume_level"));
+        let remote = hass.unrecorded(&EntityId::parse("remote.tv").unwrap());
+        assert!(remote.domain.is_empty());
     }
 
     #[test]

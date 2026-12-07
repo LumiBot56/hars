@@ -5,13 +5,19 @@
 
 use crate::button::Buttons;
 use crate::climate::Climates;
+use crate::cover::Covers;
 use crate::fan::Fans;
 use crate::humidifier::Humidifiers;
 use crate::light::{Lights, Profiles};
+use crate::lock::Locks;
+use crate::media_player::MediaPlayers;
+use crate::notify::Notifiers;
 use crate::number::Numbers;
+use crate::remote::Remotes;
 use crate::scene::Scenes;
 use crate::select::Selects;
 use crate::switch::Switches;
+use crate::vacuum::Vacuums;
 use ha_core::Hass;
 use ha_registry::{Lookup, Registries};
 use parking_lot::Mutex;
@@ -50,9 +56,15 @@ pub struct Components {
     buttons: OnceLock<Arc<Buttons>>,
     climates: OnceLock<Arc<Climates>>,
     humidifiers: OnceLock<Arc<Humidifiers>>,
-    fans: OnceLock<Arc<Fans>>,
-    numbers: OnceLock<Arc<Numbers>>,
+    vacuums: OnceLock<Arc<Vacuums>>,
     selects: OnceLock<Arc<Selects>>,
+    numbers: OnceLock<Arc<Numbers>>,
+    covers: OnceLock<Arc<Covers>>,
+    locks: OnceLock<Arc<Locks>>,
+    fans: OnceLock<Arc<Fans>>,
+    media_players: OnceLock<Arc<MediaPlayers>>,
+    remotes: OnceLock<Arc<Remotes>>,
+    notifiers: OnceLock<Arc<Notifiers>>,
     /// What every Hue bridge shares, made with the first.
     hue: OnceLock<Arc<crate::hue::Platforms>>,
     /// The entries that follow the registry, by entry id, from their
@@ -63,6 +75,12 @@ pub struct Components {
     /// The devices an entry runs, as (unique id, entry id): one entry each.
     /// Empty, and unallocated, on an install with none.
     running: Mutex<Vec<(String, String)>>,
+}
+
+impl std::fmt::Debug for Components {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Components").finish_non_exhaustive()
+    }
 }
 
 impl Components {
@@ -99,9 +117,15 @@ impl Components {
             buttons: OnceLock::new(),
             climates: OnceLock::new(),
             humidifiers: OnceLock::new(),
-            fans: OnceLock::new(),
-            numbers: OnceLock::new(),
+            vacuums: OnceLock::new(),
             selects: OnceLock::new(),
+            numbers: OnceLock::new(),
+            covers: OnceLock::new(),
+            locks: OnceLock::new(),
+            fans: OnceLock::new(),
+            media_players: OnceLock::new(),
+            remotes: OnceLock::new(),
+            notifiers: OnceLock::new(),
             hue: OnceLock::new(),
             followers: Mutex::default(),
             running: Mutex::default(),
@@ -226,6 +250,56 @@ impl Components {
             .clone()
     }
 
+    pub fn vacuums(&self) -> Arc<Vacuums> {
+        self.vacuums
+            .get_or_init(|| {
+                let c = Arc::new(Vacuums::default());
+                c.register_services(&self.hass, self.registries.clone());
+                c
+            })
+            .clone()
+    }
+
+    pub fn selects(&self) -> Arc<Selects> {
+        self.selects
+            .get_or_init(|| {
+                let c = Arc::new(Selects::default());
+                c.register_services(&self.hass, self.registries.clone());
+                c
+            })
+            .clone()
+    }
+
+    pub fn numbers(&self) -> Arc<Numbers> {
+        self.numbers
+            .get_or_init(|| {
+                let c = Arc::new(Numbers::default());
+                c.register_services(&self.hass, self.registries.clone());
+                c
+            })
+            .clone()
+    }
+
+    pub fn covers(&self) -> Arc<Covers> {
+        self.covers
+            .get_or_init(|| {
+                let c = Arc::new(Covers::default());
+                c.register_services(&self.hass, self.registries.clone());
+                c
+            })
+            .clone()
+    }
+
+    pub fn locks(&self) -> Arc<Locks> {
+        self.locks
+            .get_or_init(|| {
+                let c = Arc::new(Locks::default());
+                c.register_services(&self.hass, self.registries.clone());
+                c
+            })
+            .clone()
+    }
+
     pub fn humidifiers(&self) -> Arc<Humidifiers> {
         self.humidifiers
             .get_or_init(|| {
@@ -246,20 +320,30 @@ impl Components {
             .clone()
     }
 
-    pub fn numbers(&self) -> Arc<Numbers> {
-        self.numbers
+    pub fn media_players(&self) -> Arc<MediaPlayers> {
+        self.media_players
             .get_or_init(|| {
-                let c = Arc::new(Numbers::default());
+                let c = Arc::new(MediaPlayers::default());
                 c.register_services(&self.hass, self.registries.clone());
                 c
             })
             .clone()
     }
 
-    pub fn selects(&self) -> Arc<Selects> {
-        self.selects
+    pub fn remotes(&self) -> Arc<Remotes> {
+        self.remotes
             .get_or_init(|| {
-                let c = Arc::new(Selects::default());
+                let c = Arc::new(Remotes::default());
+                c.register_services(&self.hass, self.registries.clone());
+                c
+            })
+            .clone()
+    }
+
+    pub fn notifiers(&self) -> Arc<Notifiers> {
+        self.notifiers
+            .get_or_init(|| {
+                let c = Arc::new(Notifiers::default());
                 c.register_services(&self.hass, self.registries.clone());
                 c
             })
@@ -321,5 +405,21 @@ mod tests {
         assert!(!hass.services().has_service("button", "press"));
         let _ = c.buttons();
         assert!(hass.services().has_service("button", "press"));
+        assert!(Arc::ptr_eq(&c.selects(), &c.selects()));
+        assert!(hass.services().has_service("select", "select_option"));
+        assert!(Arc::ptr_eq(&c.numbers(), &c.numbers()));
+        assert!(hass.services().has_service("number", "set_value"));
+        assert!(Arc::ptr_eq(&c.covers(), &c.covers()));
+        assert!(hass.services().has_service("cover", "open_cover"));
+        assert!(Arc::ptr_eq(&c.locks(), &c.locks()));
+        assert!(hass.services().has_service("lock", "unlock"));
+        assert!(Arc::ptr_eq(&c.fans(), &c.fans()));
+        assert!(hass.services().has_service("fan", "set_percentage"));
+        assert!(Arc::ptr_eq(&c.media_players(), &c.media_players()));
+        assert!(hass.services().has_service("media_player", "play_media"));
+        assert!(Arc::ptr_eq(&c.remotes(), &c.remotes()));
+        assert!(hass.services().has_service("remote", "send_command"));
+        assert!(Arc::ptr_eq(&c.notifiers(), &c.notifiers()));
+        assert!(hass.services().has_service("notify", "send_message"));
     }
 }

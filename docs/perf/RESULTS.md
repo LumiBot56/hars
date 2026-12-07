@@ -605,57 +605,46 @@ not share one `CARGO_TARGET_DIR` for such a comparison: cargo names a
 workspace member's artifacts the same in both and can reuse the other
 tree's.
 
-### The `humidifier`, `fan`, `number` and `select` components, 2026-11-22
+### MQTT: sensors and binary sensors from discovery, 2026-11-28
 
-Four entity components: each holds its domain's services and the
-entities platforms add, and is made by the first platform that asks for it.
-Nothing of them runs on an install with no entity in their domains: no
-timer, no task, no socket. No integration feeds them yet.
+The `mqtt` integration (part of #92): a hand-rolled MQTT 3.1/3.1.1/5
+client over TCP, discovery of `sensor` and `binary_sensor`, and
+`mqtt.publish`. No new crate in the dependency tree (`smol_str`, already
+in it, is now also a dependency of `ha-integrations`). An install without
+an `mqtt` entry runs none of it: no task, socket or timer.
 
-Release binary (Linux aarch64, `cargo build --release --locked` in
-`rust:1`, each tree with its own target directory): main (ee4c844)
-11,034,048 bytes, branch 11,099,584 (+65,536): the four components and
-their translation, icon and manifest tables. The size moves in 64 KiB
-steps here (the linker aligns its segments), so a finer split isn't
-measurable this way.
+Release binary (macOS arm64, stripped, `cargo build --release -p
+ha-server`):
 
-Idle is unchanged: `scripts/perf-docker.sh` (Linux) on a fresh install of
-the same code with the Tuya integration on top (which adds nothing to an
-install without a Tuya entry) read 0.00 wake-ups a second and 0.000 % CPU,
-as main.
+| | bytes |
+|---|---|
+| main (9c9116c) | 10,960,832 |
+| branch, without `mqtt`'s translations | 11,276,400 (+315,568) |
+| branch | 11,458,192 (+497,360) |
 
-### `tuya`, 2026-11-22
+Under the 512 KiB of [rule 10](../PERF.md#rules), so it stays a module of
+`ha-integrations`. Of the growth, 165,120 bytes are `mqtt`'s translations
+and icons, generated from HA's wheel as every integration's are; 118,213
+bytes of their source are the strings of HA's MQTT device subentry flow
+(`config_subentries`), which `hars` doesn't have. The code is the rest
+(325 KiB): the client, discovery, the entities, and the compiled-in
+abbreviation, device-class and unit tables (`mqtt/tables.rs`).
 
-Nothing of it runs on an install with no Tuya entry: no timer, no task,
-no socket. A Tuya entry runs one task: its set-up
-(the cloud's device list, each device's specification, push format and
-report types), then one MQTT connection to Tuya's broker, renewed with
-fresh credentials a minute before they run out (two hours), and a ping
-once per 60 s keepalive, as paho does. The TLS settings for that
-connection are built once per process (`ha_http::stream`). State comes
-pushed; nothing is polled.
+While connected and idle the entry's task sleeps until its keepalive
+(a `PINGREQ` after 60 s with nothing sent or received; paho sends one
+every 60 s and ticks every second to check). The Linux harness could not
+be run: this machine's Docker VM has 972 MiB, and the release build in it
+was killed (out of memory) compiling `ha-integrations`. Indicative numbers
+from macOS instead, measured by hand (15 s warm-up, then a quiet minute,
+`ps` and `top`; a mosquitto 2.0.20 container holding six retained
+Zigbee2MQTT sensor configs and their state):
 
-Release binary (Linux aarch64, `cargo build --release --locked` in
-`rust:1`, each tree with its own target directory): main (ee4c844)
-11,034,048 bytes; with the entity components (the entry above)
-11,099,584; with `tuya` too 11,362,112 (+262,528 for `tuya`): the
-integration, its MQTT client, the TLS stream helper (`ha_http::stream`),
-`md-5` (Tuya's request key is an MD5 hash; AES-GCM and HMAC use `ring` and
-`hmac`, already linked) and `tuya`'s translation and manifest rows. The
-size moves in 64 KiB steps, so those parts aren't measured apart.
+| | RSS | CPU time over the minute | context switches over the minute |
+|---|---|---|---|
+| main (the entry isn't run) | 8.3 MiB | 0 (10 ms resolution) | 0 |
+| branch (connected, 6 entities) | 7.5 MiB | 0 (10 ms resolution) | 8 |
 
-`scripts/perf-docker.sh` (Linux, `PERF_GATE=1`), on a throwaway config
-whose one entry is a Tuya entry pointed at `scripts/vectors/tuya.py
---serve host.docker.internal 18080 18883` (a fake cloud and a broker
-that never publishes, on the host):
-
-| | binary | start→/api/ | idle RSS | idle PSS | idle CPU | wakeups/s | threads | run |
-|---|---|---|---|---|---|---|---|---|
-| main, the same config (the entry is not run) | 10.52 MiB | 3 ms | 10.1 MiB | 9.1 MiB | 0.000 % | 0.00 | 20 | 15 s warm-up, 60 s quiet |
-| branch, a fresh install | 10.84 MiB | 10 ms | 11.9 MiB | 10.9 MiB | 0.000 % | 0.00 | 20 | 15 s warm-up, 60 s quiet |
-| branch, the Tuya entry running | 10.84 MiB | 3 ms | 7.8 MiB | 6.8 MiB | 0.000 % | 0.07 | 20 | 15 s warm-up, 120 s quiet |
-
-The wake-ups are the keepalive: a ping and its answer each minute. RSS
-moved by several MiB between runs of the same binary here (an earlier run
-of the branch with the entry, pinging every 30 s, read 13.2 MiB), so these
-three runs don't show what the entry costs in memory to better than that.
+A message is dispatched to its entities with their value templates
+rendered together on one render thread (HA renders on its event loop):
+2,000 Zigbee2MQTT messages, each for six templated sensors, took 61.6 µs a
+message end to end (release build, in-memory broker, two worker threads).
